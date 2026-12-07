@@ -3,6 +3,7 @@ extern crate pdf;
 pub mod inspect;
 pub mod merge;
 pub mod pages;
+pub mod sizes;
 
 use log::warn;
 use pdf::primitive::Name;

@@ -25,11 +25,21 @@ fax = "0.2"
 pdf_render = { path = "/home/hematite/task-clones/pdf_render/render" }
 # The transform type pdf_render hands out for a text span.
 pathfinder_geometry = { git = "https://github.com/servo/pathfinder" }
-# Glyph metrics, for checking /Widths against the font program.
-font = { git = "https://github.com/pdf-rs/font", rev = "032f427839837c6e1fac7333bd4039d3482d17a7", features = ["cff"] }
+# Glyph metrics, for checking /Widths against the font program. The rev is
+# pdf_render's, not one of our own: two revs of one git crate are two crates
+# to cargo, and `GlyphId` from one is not `GlyphId` from the other, so this
+# tree must hold exactly one `font`.
+font = { git = "https://github.com/s3bk/font", rev = "5822d41d3921726ccec713101ee2ecb4d33a5b84", features = ["cff"] }
 
-# pdf_render asks for pdf over ssh; pin it to the same checkout this crate
-# patches crates.io to, so one copy of `pdf` is in the tree and its types
-# (`Page`, `PlainRef`, ...) are the ones both sides mean.
+# pdf_render takes `pdf` from git; pin that source to the same checkout
+# crates.io is patched to, so one copy of `pdf` is in the tree and its types
+# (`Page`, `PlainRef`, `Resolve`) are the ones both sides mean. Without this
+# the graph holds two `pdf` crates and pdf_render's `Resolve` is not this
+# crate's `Resolve`.
+[patch."https://github.com/pdf-rs/pdf"]
+pdf = { path = "/home/hematite/task-clones/pdf/pdf" }
+
+# The same pin for the revision of pdf_render's manifest that asked for it
+# over ssh, so an older checkout still resolves to one `pdf`.
 [patch."ssh://git@github.com/s3bk/pdf.git"]
 pdf = { path = "/home/hematite/task-clones/pdf/pdf" }

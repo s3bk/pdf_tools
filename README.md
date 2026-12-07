@@ -217,6 +217,100 @@ the scale is taken from the file instead: every glyph gives the same
 glyph that disagrees still stands out. Such fonts are named in a `note:` line,
 so a relative comparison is never mistaken for an absolute one.
 
+## Byte-size tree: `pdf_sizes`
+
+`pdf_sizes` answers "where do this file's bytes go": a tree of the document
+with a byte size on every node, and the numbers add up to the file size.
+
+```text
+cargo build --release --bin pdf_sizes
+pdf_sizes FILE [--json] [--top N] [--page N]
+```
+
+| option | meaning |
+| --- | --- |
+| `--json` | nested JSON (`{name, kind, ref, size, shared, children}`) instead of the tree |
+| `--top N` | at most N children per level; the rest fold into one `N more` line |
+| `--page N` | measure only this page (1-based); may be given several times |
+
+A size is the bytes the file stores, never the decoded content: an object is as
+big as the span from its `N G obj` keyword through `endobj`, so a stream counts
+its compressed bytes. That is the number that adds up to the file, and the one
+that says why the file is large. `src/sizes.rs` holds all of it, so another
+tool can call `pdf_tools::sizes::analyze` and get the same tree.
+
+```text
+$ pdf_sizes tests/data/weasyprint.pdf --top 3
+file      tests/data/weasyprint.pdf
+size             86218 bytes  84.2 kB
+counted          85827 bytes  83.8 kB
+overhead           391 bytes  391 B
+pages               10
+note      a page counts every object it reaches, so a shared object is in
+          each page's size while the document counts it once
+
+ 86218  84.2 kB    document
+     0               catalog  (3 0 R)  (inside object stream 63)
+     0                 page tree  (1 0 R)  (inside object stream 63)
+ 56401  55.1 kB          page 1  (6 0 R)
+     0                     page dictionary  (6 0 R)  (inside object stream 63)
+   618                     contents  (5 0 R)
+     0                     resources  (4 0 R)  (inside object stream 63)
+     0                       font dictionary  (57 0 R)  (inside object stream 63)
+     0                         font /XSOBQU  (44 0 R)  (inside object stream 63)
+     0                           descendant 1  (43 0 R)  (inside object stream 63)
+     0                             descriptor  (42 0 R)  (inside object stream 63)
+ 18741  18.3 kB                      font file (FontFile3)  (37 0 R)
+   690                           tounicode  (41 0 R)
+  ...
+411481  401.8 kB         7 more  (not listed, --top 3, page totals so the sum can exceed the file size)
+  2684  2.6 kB         object stream 63  (63 0 R)  (the bytes of its 42 object(s) are inside it, counted once here)
+   391                 overhead  (header, xref, trailer and free space, and 1 object(s) the tree does not reach)
+```
+
+The `...` there stands for the lines left out; every other line is that run's
+output as printed. Page 1 is 56401 bytes: 618 of content, and 55783 of fonts
+and the small pattern XObject, each object counted once on the page.
+
+### The walk
+
+From the catalog: `/Pages` to `/Kids` and so to every page. On a page: its
+dictionary, `/Contents`, and the `/Resources` entries for `/Font`, `/XObject`,
+`/ColorSpace`, `/ExtGState`, `/Pattern`, `/Shading` and `/Properties`. From
+there it follows references: a font to its descendant fonts, descriptor and
+embedded font program, a form XObject to its own `/Resources` and `/Contents`,
+an image XObject to its stream. Nothing else is followed, so annotations, the
+outline and the structure tree stay in the overhead line, which says how many
+objects the tree did not reach.
+
+### Counting once
+
+An object is counted once in the document and once on each page that reaches
+it. A font on two pages is in both page totals, and the document counts it
+once, so pages can sum to more than the document total: that is the point of a
+per-page figure. When a reference is reached a second time the node keeps its
+bytes and says where they were first counted, `(shared, first on page 1)`, and
+nothing is added to the total again.
+
+The four lines at the top are the whole accounting: the file size on disk, the
+sum of the counted object bytes, and the remainder as `overhead` (header, xref,
+trailer, free space, superseded revisions and unreachable objects), so
+`counted + overhead` is exactly the file size.
+
+### Object streams
+
+Objects in an object stream (`/Type /ObjStm`, what a compressed xref points at)
+have no offset of their own, so they cannot be sized: each is reported with
+size 0 and the note `inside object stream 12`, while the stream itself is
+counted once, whole, and marked `shared` with the count of objects inside it.
+A member that does not parse is listed as present but empty rather than claimed
+missing, and a `note` line says how many of the stream's objects that was.
+
+### Exit codes
+
+`0` on success, `1` when the file cannot be read or is not a PDF, and also for
+a `--page` that is out of range.
+
 ## Tests
 
 `tests/inspect.rs` runs the binary over `tests/data/weasyprint.pdf` — ten A4
