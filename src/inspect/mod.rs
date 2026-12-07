@@ -14,7 +14,9 @@ mod media;
 mod misc;
 mod objects;
 mod pages;
-mod raw;
+// The size report measures objects from their raw offsets, so it reuses this
+// layer rather than a second copy of it.
+pub(crate) mod raw;
 mod structure;
 
 use clap::{Parser, Subcommand};
