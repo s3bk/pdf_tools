@@ -229,7 +229,7 @@ pdf_sizes FILE [--json] [--top N] [--page N]
 
 | option | meaning |
 | --- | --- |
-| `--json` | nested JSON (`{name, kind, ref, size, shared, children}`) instead of the tree |
+| `--json` | nested JSON (`{name, kind, ref, size, shared, note, children}`, the file totals beside it) instead of the tree |
 | `--top N` | at most N children per level; the rest fold into one `N more` line |
 | `--page N` | measure only this page (1-based); may be given several times |
 
@@ -245,32 +245,41 @@ file      tests/data/weasyprint.pdf
 size             86218 bytes  84.2 kB
 counted          85827 bytes  83.8 kB
 overhead           391 bytes  391 B
+shared           55783 bytes  54.5 kB
 pages               10
-note      a page counts every object it reaches, so a shared object is in
-          each page's size while the document counts it once
+note      a page counts only the objects no other page reaches; what two
+          pages reach is in the shared entry at the end, counted once
 
- 86218  84.2 kB    document
-     0               catalog  (3 0 R)  (inside object stream 63)
-     0                 page tree  (1 0 R)  (inside object stream 63)
- 56401  55.1 kB          page 1  (6 0 R)
-     0                     page dictionary  (6 0 R)  (inside object stream 63)
-   618                     contents  (5 0 R)
-     0                     resources  (4 0 R)  (inside object stream 63)
-     0                       font dictionary  (57 0 R)  (inside object stream 63)
-     0                         font /XSOBQU  (44 0 R)  (inside object stream 63)
-     0                           descendant 1  (43 0 R)  (inside object stream 63)
-     0                             descriptor  (42 0 R)  (inside object stream 63)
- 18741  18.3 kB                      font file (FontFile3)  (37 0 R)
-   690                           tounicode  (41 0 R)
+86218  84.2 kB    document
+    0               catalog  (3 0 R)  (inside object stream 63)
+    0                 page tree  (1 0 R)  (inside object stream 63)
+  618                   page 1  (6 0 R)
+    0                     page dictionary  (6 0 R)  (inside object stream 63)
+  618                     contents  (5 0 R)
+    0                     resources  (4 0 R)  (inside object stream 63)
+    0                       font dictionary  (57 0 R)  (inside object stream 63)
+    0                         font /XSOBQU  (44 0 R)  (inside object stream 63)
+    0                           descendant 1  (43 0 R)  (inside object stream 63)
+    0                             descriptor  (42 0 R)  (inside object stream 63)
+    0                               font file (FontFile3)  (37 0 R)  (shared: pages 1, 2, 3, 4 and 6 more)
   ...
-411481  401.8 kB         7 more  (not listed, --top 3, page totals so the sum can exceed the file size)
-  2684  2.6 kB         object stream 63  (63 0 R)  (the bytes of its 42 object(s) are inside it, counted once here)
-   391                 overhead  (header, xref, trailer and free space, and 1 object(s) the tree does not reach)
+ 2534  2.5 kB           page 2  (8 0 R)
+  ...
+21000  20.5 kB          7 more  (not listed, --top 3)
+ 2684  2.6 kB         object stream 63  (63 0 R)  (the bytes of its 42 object(s) are inside it, counted once here)
+55783  54.5 kB        shared  (18 object(s) more than one page reaches, counted here and not on the pages)
+18741  18.3 kB          font file (FontFile3)  (37 0 R)  (pages 1, 2, 3, 4 and 6 more)
+15530  15.2 kB          font file (FontFile3)  (39 0 R)  (pages 1, 2, 3, 4 and 6 more)
+15242  14.9 kB          font file (FontFile3)  (40 0 R)  (pages 1, 2, 3, 4 and 6 more)
+ 6270  6.1 kB           6 more  (not listed, --top 3)
+  391                 overhead  (header, xref, trailer and free space, and 1 object(s) the tree does not reach)
 ```
 
 The `...` there stands for the lines left out; every other line is that run's
-output as printed. Page 1 is 56401 bytes: 618 of content, and 55783 of fonts
-and the small pattern XObject, each object counted once on the page.
+output as printed. Page 1 is 618 bytes, its content stream, and page 2 is 2534:
+the fonts and the small pattern XObject all ten pages use are not in any page's
+size but in the `shared` entry, 55783 bytes counted once, with the pages that
+reach each one.
 
 ### The walk
 
@@ -285,24 +294,30 @@ objects the tree did not reach.
 
 ### Counting once
 
-An object is counted once in the document and once on each page that reaches
-it. A font on two pages is in both page totals, and the document counts it
-once, so pages can sum to more than the document total: that is the point of a
-per-page figure. When a reference is reached a second time the node keeps its
-bytes and says where they were first counted, `(shared, first on page 1)`, and
-nothing is added to the total again.
+An object is counted once, and it is reported in exactly one place:
 
-The four lines at the top are the whole accounting: the file size on disk, the
-sum of the counted object bytes, and the remainder as `overhead` (header, xref,
-trailer, free space, superseded revisions and unreachable objects), so
-`counted + overhead` is exactly the file size.
+* in a page, when that page is the only one that reaches it;
+* in the `shared` entry, when two or more pages reach it;
+* in the document tree (the catalog, the page tree), when the document level
+  reaches it. On a page such an object is a pointer with size 0.
+
+So a page's size is what only that page reaches, and no byte appears in two
+page totals. An object inside a shared object is shared as well: the contents
+of a form XObject used on three pages are reached on all three, even though the
+walk expands the form only where it first met it.
+
+The header lines are the whole accounting: the file size on disk, the sum of
+the counted object bytes, how much of that more than one page reaches
+(`shared`), and the remainder as `overhead` (header, xref, trailer, free space,
+superseded revisions and unreachable objects), so `counted + overhead` is
+exactly the file size.
 
 ### Object streams
 
 Objects in an object stream (`/Type /ObjStm`, what a compressed xref points at)
 have no offset of their own, so they cannot be sized: each is reported with
 size 0 and the note `inside object stream 12`, while the stream itself is
-counted once, whole, and marked `shared` with the count of objects inside it.
+counted once, whole, on its own line, with the count of objects inside it.
 A member that does not parse is listed as present but empty rather than claimed
 missing, and a `note` line says how many of the stream's objects that was.
 

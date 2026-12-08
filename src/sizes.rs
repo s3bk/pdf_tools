@@ -13,10 +13,10 @@
 //!   form) has no offset of its own, so its members are reported with size 0
 //!   and a note naming the stream. The stream's bytes are counted once, as its
 //!   own node.
-//! * A page's size is the sum of the distinct objects reachable from that
-//!   page, so an object shared by two pages is in both page totals. The
-//!   document total counts each object once, which is why the pages can add up
-//!   to more than the document: the difference is shared bytes, not a bug.
+//! * A page's size is the sum of the distinct objects only that page reaches.
+//!   An object two or more pages reach is in no page's size: it is reported
+//!   once, in the `shared` entry at the end, with the pages that reach it. So
+//!   the pages plus the shared entry are the document's objects, each once.
 //! * Only the page tree and what pages reach are followed. The outline, the
 //!   name tree, metadata, the xref and the header are not, so they land in the
 //!   `overhead` line: that is what the line is for.
@@ -65,7 +65,7 @@ const CATEGORIES: [&str; 7] = [
 pub enum Kind {
     /// A document level object: the catalog, a page tree node.
     Document,
-    /// A page, whose size is everything that page reaches.
+    /// A page, whose size is what only that page reaches.
     Page,
     /// A content stream.
     Content,
@@ -81,6 +81,9 @@ pub enum Kind {
     Other,
     /// An object stream, counted once for every object it holds.
     ObjectStream,
+    /// What more than one page reaches, moved out of the pages and counted
+    /// once, here.
+    Shared,
     /// The bytes that are not an object: header, xref, trailer, free space.
     Overhead,
 }
@@ -98,6 +101,7 @@ impl Kind {
             Kind::ExtGState => "exttgstate",
             Kind::Other => "other",
             Kind::ObjectStream => "object-stream",
+            Kind::Shared => "shared",
             Kind::Overhead => "overhead",
         }
     }
@@ -115,14 +119,14 @@ pub struct Node {
     /// The bytes this node owns.
     ///
     /// For an object that is the object's run of bytes in the file, from
-    /// `N G obj` through `endobj`. For a page it is the page total, that is
-    /// every distinct object the page reaches. For an object that lives
-    /// inside an object stream it is 0, because it has no bytes of its own.
+    /// `N G obj` through `endobj`. For a page it is what only that page
+    /// reaches: what another page reaches too is 0 here and counted in the
+    /// `shared` entry. For an object that lives inside an object stream it is
+    /// 0, because it has no bytes of its own.
     pub size: u64,
-    /// These bytes were already counted somewhere else: on an earlier page, or
-    /// earlier on this page. `note` says where. A shared node still shows its
-    /// bytes when they belong to this page's total, and shows 0 when they
-    /// were already counted on this very page.
+    /// These bytes are counted somewhere else: in the document tree, in the
+    /// `shared` entry, or earlier on this very page. `note` says where, and
+    /// `size` above is 0: the bytes are shown once, where they are counted.
     pub shared: bool,
     /// Why the node looks the way it does, when that needs saying: an object
     /// inside an object stream, a reference to an object that is not there,
@@ -140,9 +144,9 @@ pub struct Options {
     pub max_children: usize,
     /// Only report these pages, 1-based. Empty reports every page.
     ///
-    /// The rest of the document is still walked, so the document total and the
-    /// `shared, first on page N` notes are the same as they would be without
-    /// the filter; the filter only decides what is printed.
+    /// Every page is still walked, so the document total, the `shared` entry
+    /// and the page lists in it are the same as they would be without the
+    /// filter; the filter only decides which pages are printed.
     pub pages: Vec<u32>,
 }
 
@@ -157,6 +161,9 @@ pub struct Report {
     /// What is left: `file_size - counted`. Header, xref, trailer, free space,
     /// and every object the tree did not reach.
     pub overhead: u64,
+    /// The bytes more than one page reaches. Counted once, in the `shared`
+    /// entry at the end of the tree, and in no page's size.
+    pub shared: u64,
     /// The pages the page tree has, whether they were reported or not.
     pub page_count: u32,
     /// What went wrong or had to be approximated while measuring.
@@ -267,6 +274,7 @@ pub fn analyze(path: impl AsRef<Path>, options: &Options) -> Result<Report, Stri
         page_total: 0,
         page: None,
         reached_streams: BTreeSet::new(),
+        reach: Reach::default(),
         options,
     };
 
@@ -311,6 +319,16 @@ pub fn analyze(path: impl AsRef<Path>, options: &Options) -> Result<Report, Stri
         catalog.children.push(node);
     }
 
+    // What more than one page reaches belongs to none of them: it moves into
+    // one shared entry at the end, and each page keeps only its own bytes.
+    let sizes: BTreeMap<u64, u64> = walker
+        .objects
+        .iter()
+        .map(|(id, o)| (*id, o.size))
+        .collect();
+    let shared = split_shared(&mut catalog, &walker.reach, &sizes);
+    let shared_bytes = shared.size;
+
     let counted = walker.counted;
     let overhead = file_size.saturating_sub(counted);
     if counted > file_size {
@@ -331,6 +349,7 @@ pub fn analyze(path: impl AsRef<Path>, options: &Options) -> Result<Report, Stri
             ", and {unreached} object(s) the tree does not reach"
         );
     }
+    catalog.children.push(shared);
     catalog.children.push(Node {
         name: "overhead".to_string(),
         kind: Kind::Overhead,
@@ -370,6 +389,7 @@ pub fn analyze(path: impl AsRef<Path>, options: &Options) -> Result<Report, Stri
         file_size,
         counted,
         overhead,
+        shared: shared_bytes,
         page_count,
         notes,
         root,
@@ -404,7 +424,41 @@ struct Walker<'a> {
     page: Option<u32>,
     /// Object streams whose members the walk reached.
     reached_streams: BTreeSet<u64>,
+    /// Where each object was reached: on which pages, or in the document tree.
+    reach: Reach,
     options: &'a Options,
+}
+
+/// Where the walk met each object.
+///
+/// An object's own bytes belong to a page only when no other page reaches it,
+/// so the walk records the pages instead: whether a font is shared is not known
+/// until every page has been measured.
+#[derive(Default)]
+struct Reach {
+    /// The pages that reached the object, once each, in the order walked.
+    pages: HashMap<u64, Vec<u32>>,
+    /// The objects the document level reached: the catalog, the page tree and
+    /// the object streams, which belong to no page.
+    doc: HashSet<u64>,
+}
+
+impl Reach {
+    /// Record one meeting: `page` is `Some(n)` on page n, `None` for a reach
+    /// from the document level.
+    fn note(&mut self, id: u64, page: Option<u32>) {
+        match page {
+            Some(n) => {
+                let pages = self.pages.entry(id).or_default();
+                if !pages.contains(&n) {
+                    pages.push(n);
+                }
+            }
+            None => {
+                self.doc.insert(id);
+            }
+        }
+    }
 }
 
 impl<'a> Walker<'a> {
@@ -419,9 +473,10 @@ impl<'a> Walker<'a> {
     /// Record that `id` was reached here, and say what to show beside it.
     ///
     /// The rules, in one place: an object is counted once in the document and
-    /// once on each page; a page's total includes the shared objects it
-    /// reaches, so the same font is in the total of every page that uses it;
-    /// reaching an object twice on one page adds nothing the second time.
+    /// once on the page it belongs to; reaching an object twice on one page
+    /// adds nothing the second time. Where the bytes are finally reported is
+    /// settled after the whole walk, by [`split_shared`], because that is when
+    /// it is known whether more than one page reaches the object.
     fn reach(
         &mut self,
         id: u64,
@@ -442,6 +497,7 @@ impl<'a> Walker<'a> {
             let note = container.map(|c| format!("inside object stream {c}"));
             return (0, false, note, new_here);
         }
+        self.reach.note(id, self.page);
         let first = self.first.get(&id).copied();
         if !new_here {
             let note = match first {
@@ -824,9 +880,10 @@ impl<'a> Walker<'a> {
 
     /// One page: its dictionary, its content streams, and its resources.
     ///
-    /// The page node's size is the page total, everything distinct the page
-    /// reaches, which is why it is not the sum of the visible children alone
-    /// when an object had to be counted under a shared node.
+    /// The size set here is the page total, everything distinct the page
+    /// reaches; [`split_shared`] rewrites it to what only this page reaches
+    /// once the whole document has been walked and the shared objects are
+    /// known.
     fn page_node(&mut self, pref: PlainRef, n: u32, inherited: &Option<Primitive>) -> Node {
         let saved = (self.page, self.page_total);
         self.page = Some(n);
@@ -889,6 +946,161 @@ impl<'a> Walker<'a> {
             _ => {}
         }
     }
+}
+
+/// Move what more than one page reaches out of the pages and into one `shared`
+/// node, and leave each page with what only that page reaches.
+///
+/// Returns the `shared` node, whose size is the sum of the objects that moved.
+///
+/// Two rules make the split honest:
+///
+/// * A node inherits its parent's pages. The contents of a form XObject used on
+///   three pages are reached on all three, but the walk expands the form only
+///   where it first met it, so their own page list would name one page.
+/// * An object the document tree reaches is not a page's, and its bytes are
+///   already reported there: on a page it becomes a pointer with size 0.
+fn split_shared(catalog: &mut Node, reach: &Reach, sizes: &BTreeMap<u64, u64>) -> Node {
+    // The first place each shared object was met, as a node carrying its own
+    // bytes, and the shared object it hangs under (if any).
+    let mut moved: BTreeMap<u64, (Node, Option<u64>)> = BTreeMap::new();
+    let mut order: Vec<u64> = Vec::new();
+    walk_split(catalog, &[], false, None, reach, sizes, &mut moved, &mut order);
+
+    let mut under: BTreeMap<Option<u64>, Vec<u64>> = BTreeMap::new();
+    for id in &order {
+        let parent = moved[id].1;
+        under.entry(parent).or_default().push(*id);
+    }
+    let mut children: Vec<Node> = under
+        .get(&None)
+        .map(|ids| ids.iter().map(|id| shared_subtree(*id, &moved, &under)).collect())
+        .unwrap_or_default();
+    children.sort_by(|a, b| accounted(b).cmp(&accounted(a)).then(a.name.cmp(&b.name)));
+    let size = children.iter().map(accounted).sum();
+    let count = order.len();
+    Node {
+        name: "shared".to_string(),
+        kind: Kind::Shared,
+        reference: None,
+        size,
+        shared: true,
+        note: Some(format!(
+            "{count} object(s) more than one page reaches, counted here and not on the pages"
+        )),
+        children,
+    }
+}
+
+/// One shared object as a node, with the shared objects it contains below it.
+fn shared_subtree(
+    id: u64,
+    moved: &BTreeMap<u64, (Node, Option<u64>)>,
+    under: &BTreeMap<Option<u64>, Vec<u64>>,
+) -> Node {
+    let mut node = moved[&id].0.clone();
+    if let Some(ids) = under.get(&Some(id)) {
+        node.children = ids
+            .iter()
+            .map(|child| shared_subtree(*child, moved, under))
+            .collect();
+    }
+    node
+}
+
+/// The recursive half of [`split_shared`]: classify one node, zero the bytes
+/// that belong somewhere else, and hand the pages down to its children.
+///
+/// Returns the pages this node is on, its own and its parent's together.
+#[allow(clippy::too_many_arguments)]
+fn walk_split(
+    node: &mut Node,
+    inherited: &[u32],
+    in_page: bool,
+    parent_shared: Option<u64>,
+    reach: &Reach,
+    sizes: &BTreeMap<u64, u64>,
+    moved: &mut BTreeMap<u64, (Node, Option<u64>)>,
+    order: &mut Vec<u64>,
+) -> Vec<u32> {
+    let own = node
+        .reference
+        .and_then(|r| reach.pages.get(&r.id))
+        .map(|pages| pages.as_slice())
+        .unwrap_or(&[]);
+    let pages = joined(inherited, own);
+
+    let child_in_page = in_page || node.kind == Kind::Page;
+    let mut child_parent = parent_shared;
+
+    if let Some(r) = node.reference {
+        // The notes the walk wrote, in the words the split now uses.
+        if let Some(note) = node.note.as_deref() {
+            if note.starts_with("shared, first in the document tree") {
+                node.note = Some("already counted in the document tree".to_string());
+            } else if note.starts_with("shared, counted on this page already") {
+                node.note = Some("already counted on this page".to_string());
+            }
+        }
+        if reach.doc.contains(&r.id) {
+            if in_page {
+                node.size = 0;
+                node.shared = true;
+                node.note = Some("counted in the document tree".to_string());
+            }
+        } else if pages.len() > 1 {
+            let list = page_list(&pages);
+            if let std::collections::btree_map::Entry::Vacant(unreported) = moved.entry(r.id) {
+                let mut bare = node.clone();
+                bare.children.clear();
+                bare.size = sizes.get(&r.id).copied().unwrap_or(0);
+                bare.shared = true;
+                bare.note = Some(list.clone());
+                unreported.insert((bare, parent_shared));
+                order.push(r.id);
+            }
+            node.size = 0;
+            node.shared = true;
+            node.note = Some(format!("shared: {list}"));
+            child_parent = Some(r.id);
+        }
+    }
+    for child in &mut node.children {
+        walk_split(
+            child,
+            &pages,
+            child_in_page,
+            child_parent,
+            reach,
+            sizes,
+            moved,
+            order,
+        );
+    }
+    if node.kind == Kind::Page {
+        // What only this page reaches, which is what its children now carry.
+        node.size = node.children.iter().map(accounted).sum();
+    }
+    pages
+}
+
+/// Two page lists merged, in page order and without repeats.
+fn joined(a: &[u32], b: &[u32]) -> Vec<u32> {
+    let mut pages = a.to_vec();
+    pages.extend_from_slice(b);
+    pages.sort_unstable();
+    pages.dedup();
+    pages
+}
+
+/// `pages 1, 3, 7`: a short page list for a note, cut before it grows long.
+fn page_list(pages: &[u32]) -> String {
+    let shown = pages.iter().take(4).map(|p| p.to_string()).collect::<Vec<_>>();
+    let mut out = format!("pages {}", shown.join(", "));
+    if pages.len() > shown.len() {
+        let _ = write!(out, " and {} more", pages.len() - shown.len());
+    }
+    out
 }
 
 /// What one object stream yielded: its members, and what did not parse.
@@ -1080,36 +1292,46 @@ fn label(category: &str) -> &'static str {
 /// what makes a container inside an object stream (size 0, real bytes below)
 /// carry its weight when it is collapsed.
 fn accounted(node: &Node) -> u64 {
-    if node.kind == Kind::Page {
+    // A page and the shared entry carry a total: their children are what the
+    // total is made of, not a second helping of bytes.
+    if matches!(node.kind, Kind::Page | Kind::Shared) {
         return node.size;
     }
     node.size + node.children.iter().map(accounted).sum::<u64>()
 }
 
 /// Keep at most `max` children per level, the rest summed into one node.
+///
+/// The `shared` and `overhead` lines are the report's summary and are never
+/// folded away; `max` counts the ordinary children.
 fn trim(node: &mut Node, max: usize) {
     if node.children.len() > max {
-        let rest = node.children.split_off(max);
-        let count = rest.len();
-        let size = rest.iter().map(accounted).sum();
-        // A collapsed run of pages sums page totals, which overlap: the sum
-        // then runs past the file size, and a reader who does not know that
-        // takes it for a bug. Say so on the line itself.
-        let any_page = rest.iter().any(|n| n.kind == Kind::Page);
-        let note = if any_page {
-            format!("not listed, --top {max}, page totals so the sum can exceed the file size")
-        } else {
-            format!("not listed, --top {max}")
-        };
-        node.children.push(Node {
-            name: format!("{count} more"),
-            kind: Kind::Other,
-            reference: None,
-            size,
-            shared: false,
-            note: Some(note),
-            children: Vec::new(),
-        });
+        let mut children = std::mem::take(&mut node.children);
+        let mut summary = Vec::new();
+        let mut rest = Vec::new();
+        for child in children.drain(..) {
+            if matches!(child.kind, Kind::Shared | Kind::Overhead) {
+                summary.push(child);
+            } else {
+                rest.push(child);
+            }
+        }
+        if rest.len() > max {
+            let folded = rest.split_off(max);
+            let count = folded.len();
+            let size = folded.iter().map(accounted).sum();
+            rest.push(Node {
+                name: format!("{count} more"),
+                kind: Kind::Other,
+                reference: None,
+                size,
+                shared: false,
+                note: Some(format!("not listed, --top {max}")),
+                children: Vec::new(),
+            });
+        }
+        rest.extend(summary);
+        node.children = rest;
     }
     for child in &mut node.children {
         trim(child, max);
@@ -1142,14 +1364,20 @@ impl Report {
             self.overhead,
             human(self.overhead)
         );
+        let _ = writeln!(
+            out,
+            "shared    {:>12} bytes  {}",
+            self.shared,
+            human(self.shared)
+        );
         let _ = writeln!(out, "pages     {:>12}", self.page_count);
         for note in &self.notes {
             let _ = writeln!(out, "note      {note}");
         }
         let _ = writeln!(
             out,
-            "note      a page counts every object it reaches, so a shared object is in\n\
-             \x20         each page's size while the document counts it once"
+            "note      a page counts only the objects no other page reaches; what two\n\
+             \x20         pages reach is in the shared entry at the end, counted once"
         );
         out.push('\n');
 
@@ -1194,6 +1422,7 @@ impl Report {
         let _ = writeln!(out, "  \"file_size\": {},", self.file_size);
         let _ = writeln!(out, "  \"counted\": {},", self.counted);
         let _ = writeln!(out, "  \"overhead\": {},", self.overhead);
+        let _ = writeln!(out, "  \"shared\": {},", self.shared);
         let _ = writeln!(out, "  \"page_count\": {},", self.page_count);
         out.push_str("  \"notes\": [");
         for (i, note) in self.notes.iter().enumerate() {
@@ -1403,9 +1632,11 @@ mod tests {
 
     #[test]
     fn page_two_children_add_up_trimmed() {
-        // The case that was wrong: page 2 is 58317 bytes, and with `--top 2`
-        // its listed children were 0 + 2534 + 0 before the collapsed node
-        // carried the bytes it hid.
+        // The case that was wrong once: with `--top 2` page 2's listed
+        // children were 0 + 2534 + 0 before the collapsed node carried the
+        // bytes it hid. The page is 2534 bytes, its own content: the 55783
+        // bytes of fonts it shares with the other nine pages are not its own
+        // and sit in the `shared` entry instead.
         let Some(path) = weasyprint() else { return };
         let report = analyze(
             path,
@@ -1419,8 +1650,8 @@ mod tests {
         let mut pages = Vec::new();
         page_nodes(&report.root, &mut pages);
         assert_eq!(pages.len(), 1, "only page 2 was asked for");
-        assert_eq!(pages[0].size, 58317);
-        assert_eq!(children_accounted(&pages[0]), 58317);
+        assert_eq!(pages[0].size, 2534);
+        assert_eq!(children_accounted(&pages[0]), 2534);
     }
 
     #[test]
@@ -1433,5 +1664,33 @@ mod tests {
         for max in [3, 6] {
             check(path, max, (1..=5).collect());
         }
+    }
+
+    #[test]
+    fn shared_objects_leave_the_pages_and_are_counted_once() {
+        let Some(path) = weasyprint() else { return };
+        let report = analyze(path, &Options::default()).expect("weasyprint.pdf");
+        assert!(
+            report.shared > 0,
+            "ten pages of the same fonts share their programs, so something must be shared"
+        );
+        // The tree still closes: every byte of the file is in exactly one
+        // place, with the shared bytes moved out of the pages, not copied.
+        let body: u64 = report.root.children.iter().map(accounted).sum();
+        assert_eq!(
+            body, report.file_size,
+            "the tree adds to {body}, the file is {}",
+            report.file_size
+        );
+        // A page holds only what no other page reaches.
+        let mut pages = Vec::new();
+        page_nodes(&report.root, &mut pages);
+        let page_sum: u64 = pages.iter().map(|p| p.size).sum();
+        assert!(
+            page_sum + report.shared <= report.counted,
+            "pages {page_sum} plus shared {} is more than the counted {}",
+            report.shared,
+            report.counted
+        );
     }
 }

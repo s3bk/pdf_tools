@@ -18,9 +18,9 @@ use pdf_tools::sizes::{analyze, Options};
     after_long_help = "\
 An object's size is the bytes it occupies in the file, from `N G obj` through
 `endobj`, stream body included, so the counted objects plus the overhead line
-add up to the size on disk. A page's size is every distinct object it reaches,
-so an object shared by two pages counts in both page totals while the document
-total counts it once.
+add up to the size on disk. A page's size is what only that page reaches: what
+two or more pages reach is counted once, in the `shared` entry at the end, with
+the pages that reach it.
 
 Objects inside an object stream have no offset of their own: they are reported
 with size 0 and the stream is counted once, as its own node.
