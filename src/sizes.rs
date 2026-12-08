@@ -2033,9 +2033,10 @@ mod tests {
         out
     }
 
-    /// Three pages, one `/Resources` dictionary: the font and the image in it
-    /// are reached by all three pages, each page's own dictionary and content
-    /// stream by one, and the catalog and the page tree by no page at all.
+    /// Three pages. The font and the image are reached by all three; a second
+    /// font and a second resource dictionary by pages 2 and 3 only, so a
+    /// `--page 1` report must still count them; each page's own dictionary and
+    /// content stream by one; the catalog and the page tree by no page at all.
     ///
     /// Three pages and not two: an object met on a third page must not be
     /// entered in the shared tree a second time, which two pages cannot show.
@@ -2045,22 +2046,23 @@ mod tests {
             "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
             // 2: page tree
             "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".to_string(),
-            // 3, 4, 5: the pages, all pointing at resource object 6
+            // 3: page 1, with resources of its own
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
              /Resources 6 0 R /Contents 9 0 R >>"
                 .to_string(),
+            // 4, 5: pages 2 and 3, sharing resource object 12
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
-             /Resources 6 0 R /Contents 10 0 R >>"
+             /Resources 12 0 R /Contents 10 0 R >>"
                 .to_string(),
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
-             /Resources 6 0 R /Contents 11 0 R >>"
+             /Resources 12 0 R /Contents 11 0 R >>"
                 .to_string(),
-            // 6: the resources all three pages reach
+            // 6: page 1's resources
             "<< /Font << /F1 7 0 R >> /XObject << /Im1 8 0 R >> >>".to_string(),
-            // 7: the font
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Shared /Encoding /WinAnsiEncoding >>"
+            // 7: the font every page reaches
+            "<< /Type /Font /Subtype /Type1 /BaseFont /EveryPage /Encoding /WinAnsiEncoding >>"
                 .to_string(),
-            // 8: the image
+            // 8: the image every page reaches
             stream_with(
                 "/Type /XObject /Subtype /Image /Width 1 /Height 1 \
                  /ColorSpace /DeviceGray /BitsPerComponent 8",
@@ -2070,6 +2072,12 @@ mod tests {
             stream("BT /F1 12 Tf 20 100 Td (one) Tj ET\n"),
             stream("BT /F1 12 Tf 20 100 Td (two) Tj ET\n"),
             stream("BT /F1 12 Tf 20 100 Td (three) Tj ET\n"),
+            // 12: the resources of pages 2 and 3, which page 1 never reaches
+            "<< /Font << /F1 7 0 R /F2 13 0 R >> /XObject << /Im1 8 0 R >> >>"
+                .to_string(),
+            // 13: the font of pages 2 and 3 only
+            "<< /Type /Font /Subtype /Type1 /BaseFont /TwoPages /Encoding /WinAnsiEncoding >>"
+                .to_string(),
         ])
     }
 
@@ -2180,28 +2188,36 @@ mod tests {
                 );
             }
 
-            // What all three pages reach is in the entry, with its bytes, once.
+            // What several pages reach is in the entry, with its bytes, once,
+            // including the resources and font that only pages 2 and 3 reach.
             let shared = find_kind(&report.root, Kind::Shared).expect("a shared entry");
-            for id in [6u64, 7, 8] {
+            for id in [7u64, 8, 12, 13] {
                 let mut found = Vec::new();
                 with_reference(shared, id, &mut found);
                 assert_eq!(found.len(), 1, "object {id} should be in the entry once");
                 assert!(accounted(found[0]) > 0, "object {id} lost its bytes");
             }
 
-            // A page keeps its own dictionary and content stream and points at
-            // the shared resources with 0 bytes.
+            // Page 1 keeps its own resources, which no other page reaches, and
+            // in them a pointer to the font all three pages share.
             let resources = pages[0]
                 .children
                 .iter()
                 .find(|c| c.name == "resources")
                 .expect("the resources under page 1");
-            assert_eq!(resources.size, 0);
-            assert!(resources.shared);
+            assert!(resources.size > 0, "page 1's own resources stay in page 1");
+            assert!(!resources.shared);
+            let font = resources
+                .children
+                .iter()
+                .find(|c| c.name == "font /F1")
+                .expect("the font under page 1");
+            assert_eq!(font.size, 0);
+            assert!(font.shared);
             assert_eq!(
-                resources.note.as_deref(),
+                font.note.as_deref(),
                 Some("shared: pages 1, 2, 3"),
-                "the resources node should say where its bytes are counted"
+                "the font node should say where its bytes are counted"
             );
         });
     }
