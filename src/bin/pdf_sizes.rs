@@ -48,7 +48,8 @@ struct Args {
     #[arg(long, value_name = "N", default_value_t = 0)]
     top: usize,
 
-    /// Only this page, 1-based; may be given more than once
+    /// Print only this page, 1-based; may be given more than once. The
+    /// totals do not change: every page is still measured
     #[arg(long = "page", value_name = "N")]
     page: Vec<u32>,
 }
