@@ -231,7 +231,7 @@ pdf_sizes FILE [--json] [--top N] [--page N]
 | --- | --- |
 | `--json` | nested JSON (`{name, kind, ref, size, shared, note, children}`, the file totals beside it) instead of the tree |
 | `--top N` | at most N children per level; the rest fold into one `N more` line |
-| `--page N` | measure only this page (1-based); may be given several times |
+| `--page N` | print only this page (1-based); may be given several times. The page filter changes what is printed, never the totals: `shared` and `unreachable` are the same either way |
 
 A size is the bytes the file stores, never the decoded content: an object is as
 big as the span from its `N G obj` keyword through `endobj`, so a stream counts
@@ -241,14 +241,16 @@ tool can call `pdf_tools::sizes::analyze` and get the same tree.
 
 ```text
 $ pdf_sizes tests/data/weasyprint.pdf --top 3
-file      tests/data/weasyprint.pdf
-size             86218 bytes  84.2 kB
-counted          85827 bytes  83.8 kB
-overhead           391 bytes  391 B
-shared           55783 bytes  54.5 kB
-pages               10
-note      a page counts only the objects no other page reaches; what two
-          pages reach is in the shared entry at the end, counted once
+file        tests/data/weasyprint.pdf
+size               86218 bytes  84.2 kB
+counted            85827 bytes  83.8 kB
+overhead             391 bytes  391 B
+shared             55783 bytes  54.5 kB
+unreachable         2684 bytes  2.6 kB
+pages                 10
+note        a page counts only the objects no other page reaches; what
+            two or more pages reach is in the shared entry, counted once;
+            what no page reaches at all is the unreachable line
 
 86218  84.2 kB    document
     0               catalog  (3 0 R)  (inside object stream 63)
@@ -257,8 +259,8 @@ note      a page counts only the objects no other page reaches; what two
     0                     page dictionary  (6 0 R)  (inside object stream 63)
   618                     contents  (5 0 R)
     0                     resources  (4 0 R)  (inside object stream 63)
-    0                       font dictionary  (57 0 R)  (inside object stream 63)
-    0                         font /XSOBQU  (44 0 R)  (inside object stream 63)
+    0                       font dictionary  (57 0 R)  (inside object stream 63; shared: pages 1, 2, 3, 4 and 6 more)
+    0                         font /XSOBQU  (44 0 R)  (inside object stream 63; shared: pages 1, 2, 3, 4 and 6 more)
     0                           descendant 1  (43 0 R)  (inside object stream 63)
     0                             descriptor  (42 0 R)  (inside object stream 63)
     0                               font file (FontFile3)  (37 0 R)  (shared: pages 1, 2, 3, 4 and 6 more)
@@ -267,7 +269,7 @@ note      a page counts only the objects no other page reaches; what two
   ...
 21000  20.5 kB          7 more  (not listed, --top 3)
  2684  2.6 kB         object stream 63  (63 0 R)  (the bytes of its 42 object(s) are inside it, counted once here)
-55783  54.5 kB        shared  (18 object(s) more than one page reaches, counted here and not on the pages)
+55783  54.5 kB        shared  (10 object(s) more than one page reaches, counted here and not on the pages)
 18741  18.3 kB          font file (FontFile3)  (37 0 R)  (pages 1, 2, 3, 4 and 6 more)
 15530  15.2 kB          font file (FontFile3)  (39 0 R)  (pages 1, 2, 3, 4 and 6 more)
 15242  14.9 kB          font file (FontFile3)  (40 0 R)  (pages 1, 2, 3, 4 and 6 more)
@@ -279,7 +281,9 @@ The `...` there stands for the lines left out; every other line is that run's
 output as printed. Page 1 is 618 bytes, its content stream, and page 2 is 2534:
 the fonts and the small pattern XObject all ten pages use are not in any page's
 size but in the `shared` entry, 55783 bytes counted once, with the pages that
-reach each one.
+reach each one. The 2684 bytes of `unreachable` are the object stream: the
+catalog, the page tree and the fonts stored inside it are reached by no page,
+and the stream's own bytes are the only part of that with a size.
 
 ### The walk
 
@@ -294,23 +298,37 @@ objects the tree did not reach.
 
 ### Counting once
 
-An object is counted once, and it is reported in exactly one place:
+An object's bytes are counted at the highest node of the tree that reaches them,
+and at no other:
 
 * in a page, when that page is the only one that reaches it;
-* in the `shared` entry, when two or more pages reach it;
-* in the document tree (the catalog, the page tree), when the document level
-  reaches it. On a page such an object is a pointer with size 0.
+* in the `shared` entry, when two or more pages reach it and nothing above them
+  does. Such an object appears in each such page with size 0 and a note naming
+  the pages that reach it;
+* in the document tree (the catalog, the page tree, an object stream), when the
+  document level reaches it. On a page it is a pointer with size 0. The
+  `unreachable` line sums those bytes: the part of the file no page accounts
+  for. The nodes stay printed where they are; the line is a summary, not a
+  bucket.
 
 So a page's size is what only that page reaches, and no byte appears in two
-page totals. An object inside a shared object is shared as well: the contents
-of a form XObject used on three pages are reached on all three, even though the
-walk expands the form only where it first met it.
+places. An object inside a shared object is shared as well: the contents of a
+form XObject used on three pages are reached on all three, even though the walk
+expands the form only where it first met it. An object with no bytes of its own
+(a member of an object stream) adds nothing to the entry; its note says where it
+lives and which pages reach it.
 
-The header lines are the whole accounting: the file size on disk, the sum of
-the counted object bytes, how much of that more than one page reaches
-(`shared`), and the remainder as `overhead` (header, xref, trailer, free space,
-superseded revisions and unreachable objects), so `counted + overhead` is
-exactly the file size.
+The header lines are the whole accounting: the file size on disk, the sum of the
+counted object bytes, how much of that more than one page reaches (`shared`),
+how much no page reaches (`unreachable`), and the remainder as `overhead`
+(header, xref, trailer, free space, superseded revisions and objects the tree
+never reaches). So `counted + overhead` is the file size, and every page's size
+plus `shared` plus `unreachable` is `counted`.
+
+Under `--page` the totals stay the same, because every page is walked and
+measured whatever is printed. What changes is that a page which is not printed
+takes its own bytes with it: what only a hidden page reaches is then in neither
+a printed page nor a total, so the printed tree adds up to less than the file.
 
 ### Object streams
 
@@ -332,6 +350,12 @@ a `--page` that is out of range.
 pages of Type0 / Identity-H text from WeasyPrint, whose two-byte `/ToUnicode`
 codes and unreadable CFF `/FontMatrix` both used to be decoded wrongly. The
 fixture is not in git; the test skips when it is missing.
+
+The accounting tests in `src/sizes.rs` do not depend on that fixture: each
+builds the document it needs (a hand-written PDF with real object offsets, or a
+`Node` tree) and checks the arithmetic, so what a page keeps, what the `shared`
+entry holds and what `unreachable` sums can be read off the test that pins it
+down.
 
 The standard fonts are taken from `$STANDARD_FONTS`; when that is unset,
 `$PDF_STANDARD_FONTS` or one of the known font directories is used, because
