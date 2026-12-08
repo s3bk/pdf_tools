@@ -2381,6 +2381,18 @@ mod tests {
                 Some("inside object stream 6"),
                 "the walk's note must survive the split"
             );
+
+            // A member with no bytes of its own is not entered in the shared
+            // entry: it has nothing to count there, and its note says where it
+            // actually lives.
+            assert_eq!(report.shared, 0, "nothing in this document is shared");
+            let shared = find_kind(&report.root, Kind::Shared).expect("a shared entry");
+            let mut entered = Vec::new();
+            with_reference(shared, 7, &mut entered);
+            assert!(
+                entered.is_empty(),
+                "a 0-byte member was entered in the shared entry"
+            );
         });
     }
 }
