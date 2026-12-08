@@ -180,9 +180,11 @@ pub struct Report {
     /// The bytes no page reaches: the catalog, the page tree, the object
     /// streams, and everything only they reach. Counted once, in the tree
     /// where they are (`counted` includes them), and summed here because no
-    /// page accounts for them. A summary line, not a bucket: the nodes it
-    /// stands for stay printed where they are. Like `shared`, the same with
-    /// and without a page filter.
+    /// page accounts for them. An object a page also reaches is here as well
+    /// when a document-level node reaches it: the higher node keeps the bytes,
+    /// so the page cannot. A summary line, not a bucket: the nodes it stands
+    /// for stay printed where they are. Like `shared`, the same with and
+    /// without a page filter.
     pub unreachable: u64,
     /// The pages the page tree has, whether they were reported or not.
     pub page_count: u32,

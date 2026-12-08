@@ -320,7 +320,7 @@ lives and which pages reach it.
 
 The header lines are the whole accounting: the file size on disk, the sum of the
 counted object bytes, how much of that more than one page reaches (`shared`),
-how much no page reaches (`unreachable`), and the remainder as `overhead`
+how much no page accounts for (`unreachable`), and the remainder as `overhead`
 (header, xref, trailer, free space, superseded revisions and objects the tree
 never reaches). So `counted + overhead` is the file size, and every page's size
 plus `shared` plus `unreachable` is `counted`.
